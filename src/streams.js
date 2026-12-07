@@ -89,7 +89,7 @@ class StreamService {
       st.restarts = 0;
       this._spawn(st);
     }
-    return { url: `http://127.0.0.1:${this.port}/s/${key}` };
+    return { key, url: `http://127.0.0.1:${this.port}/s/${key}` };
   }
 
   _spawn(st) {
@@ -187,7 +187,12 @@ class StreamService {
 
   _onRequest(req, res) {
     const m = /^\/s\/([a-f0-9]+)(?:$|[?/])/.exec(req.url || '');
-    const st = m ? this.streams.get(m[1]) : null;
+    this.pipeStream(m ? m[1] : null, req, res);
+  }
+
+  /** 将指定 key 的实时 fMP4 流直接写入 HTTP 响应（供本机与局域网 Web 服务复用） */
+  pipeStream(key, req, res) {
+    const st = key ? this.streams.get(key) : null;
     if (!st) {
       res.statusCode = 404;
       res.end();

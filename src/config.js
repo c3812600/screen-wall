@@ -3,6 +3,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { DEFAULT_TRANSITION, normalizeTransition } = require('./shared/transitions');
+
+const DEFAULT_WEB_PORT = 18800;
 
 function nowIso() {
   return new Date().toISOString();
@@ -37,11 +40,13 @@ class ConfigStore {
   constructor(root) {
     this.root = root;
     this.projectsDir = path.join(root, 'projects');
+    this.mediaDir = path.join(root, 'media');
     this.settingsPath = path.join(root, 'settings.json');
   }
 
   ensure() {
     fs.mkdirSync(this.projectsDir, { recursive: true });
+    fs.mkdirSync(this.mediaDir, { recursive: true });
     if (!fs.existsSync(this.settingsPath)) this.writeJson(this.settingsPath, {});
   }
 
@@ -72,6 +77,62 @@ class ConfigStore {
     return this.readSettings().activeProjectId || null;
   }
 
+  getWebPort() {
+    const raw = this.readSettings().webPort;
+    if (raw == null || raw === '') return DEFAULT_WEB_PORT;
+    return clampInt(raw, 1024, 65535, DEFAULT_WEB_PORT);
+  }
+
+  setWebPort(port) {
+    const next = clampInt(port, 1024, 65535, DEFAULT_WEB_PORT);
+    const settings = this.readSettings();
+    settings.webPort = next;
+    this.writeJson(this.settingsPath, settings);
+    return next;
+  }
+
+  getTransition() {
+    return normalizeTransition(this.readSettings().transition, {
+      fallback: DEFAULT_TRANSITION,
+    });
+  }
+
+  setTransition(transition) {
+    const next = normalizeTransition(transition, {
+      fallback: this.getTransition(),
+    });
+    const settings = this.readSettings();
+    settings.transition = next;
+    this.writeJson(this.settingsPath, settings);
+    return next;
+  }
+
+  /** 判断指定本地路径是否允许被 Web 编辑器预览（上传目录内，或任一项目引用的素材路径） */
+  isAllowedMediaPath(filePath) {
+    if (!filePath || typeof filePath !== 'string') return false;
+    const resolved = path.resolve(filePath);
+    const norm = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    const mediaRoot = path.resolve(this.mediaDir);
+    const mediaPrefix =
+      (process.platform === 'win32' ? mediaRoot.toLowerCase() : mediaRoot) + path.sep;
+    if (norm.startsWith(mediaPrefix)) return true;
+
+    this.ensure();
+    for (const file of fs.readdirSync(this.projectsDir)) {
+      if (!file.endsWith('.json')) continue;
+      const p = this.readJson(path.join(this.projectsDir, file), null);
+      if (!p || !Array.isArray(p.components)) continue;
+      for (const c of p.components) {
+        if (!c || typeof c.source !== 'string' || !c.source.trim()) continue;
+        if (/^[a-z][a-z0-9+.-]*:/i.test(c.source.trim())) continue;
+        const compPath = path.resolve(c.source.trim());
+        const compNorm = process.platform === 'win32' ? compPath.toLowerCase() : compPath;
+        if (compNorm === norm) return true;
+      }
+    }
+    return false;
+  }
+
   projectPath(id) {
     return path.join(this.projectsDir, `${id}.json`);
   }
@@ -88,6 +149,7 @@ class ConfigStore {
         id: p.id,
         name: p.name,
         canvas: p.canvas,
+        transition: p.transition || null,
         componentCount: Array.isArray(p.components) ? p.components.length : 0,
         updatedAt: p.updatedAt,
       }));
@@ -106,7 +168,7 @@ class ConfigStore {
     return list.length ? this.loadProject(list[0].id) : null;
   }
 
-  createProject({ name, width, height, auto, layout } = {}) {
+  createProject({ name, width, height, auto, layout, transition } = {}) {
     this.ensure();
     const canvas = {
       width: clampInt(width, 160, 16384, 1920),
@@ -125,6 +187,10 @@ class ConfigStore {
       createdAt: nowIso(),
       updatedAt: nowIso(),
     };
+    if (transition) {
+      const norm = normalizeTransition(transition, { fallback: DEFAULT_TRANSITION, allowInherit: true });
+      if (norm.type !== 'inherit') project.transition = norm;
+    }
     this.writeJson(this.projectPath(project.id), project);
     return project;
   }
@@ -148,6 +214,13 @@ class ConfigStore {
       createdAt: project.createdAt || nowIso(),
       updatedAt: nowIso(),
     };
+    if (project.transition) {
+      const norm = normalizeTransition(project.transition, {
+        fallback: DEFAULT_TRANSITION,
+        allowInherit: true,
+      });
+      if (norm.type !== 'inherit') saved.transition = norm;
+    }
     this.writeJson(this.projectPath(saved.id), saved);
     return saved;
   }

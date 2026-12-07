@@ -24,9 +24,12 @@ const HANDLE_SIGN = {
 
 const EXT_TYPE = {
   mp4: 'video', webm: 'video', mov: 'video', mkv: 'video', avi: 'video', m4v: 'video',
-  png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', webp: 'image', bmp: 'image',
+  png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', webp: 'image', bmp: 'image', svg: 'image',
   html: 'website', htm: 'website',
 };
+
+const IS_WEB = !!window.api?.isWeb;
+let hostScreenSize = null;
 
 function uid() {
   return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -35,6 +38,9 @@ function uid() {
 function toDisplayUrl(src) {
   const s = String(src || '').trim();
   if (!s) return '';
+  if (window.api && typeof window.api.mediaUrl === 'function') {
+    return window.api.mediaUrl(s);
+  }
   if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return s; // 任意协议（http/file/rtsp…）原样放行
   let p = s.replace(/\\/g, '/');
   if (!/^\//.test(p)) p = '/' + p;
@@ -133,7 +139,11 @@ let lastHistoryPush = 0;
 let clipboard = null;
 
 function snapshot() {
-  return JSON.stringify({ canvas: project.canvas, components: project.components });
+  return JSON.stringify({
+    canvas: project.canvas,
+    transition: project.transition || null,
+    components: project.components,
+  });
 }
 
 function resetHistory() {
@@ -159,6 +169,8 @@ function pushHistoryDebounced() {
 function applySnapshot(json) {
   const data = JSON.parse(json);
   project.canvas = data.canvas;
+  if (data.transition) project.transition = data.transition;
+  else delete project.transition;
   project.components = data.components;
   if (!compById(selectedId)) selectedId = null;
   renderCanvas();
@@ -806,11 +818,307 @@ $('#btn-save').addEventListener('click', saveProject);
 $('#btn-quit').addEventListener('click', () => window.api.quit());
 $('#btn-help').addEventListener('click', () => $('#dlg-help').showModal());
 
+/* ---------------- 转场效果设置与实时预览 ---------------- */
+
+const Transitions = window.ScreenTransitions;
+
+function fillTransitionSelect(selectEl, { includeInherit = false } = {}) {
+  if (!selectEl || !Transitions) return;
+  selectEl.innerHTML = '';
+  if (includeInherit) {
+    const opt = document.createElement('option');
+    opt.value = 'inherit';
+    opt.textContent = '跟随全局默认';
+    selectEl.appendChild(opt);
+  }
+  for (const item of Transitions.listTransitions()) {
+    const opt = document.createElement('option');
+    opt.value = item.id;
+    opt.textContent = item.label;
+    selectEl.appendChild(opt);
+  }
+}
+
+function syncProjectTransitionInputs(prefix, tr) {
+  const sel = $(`#${prefix}-tr-type`);
+  const dur = $(`#${prefix}-tr-dur`);
+  if (!sel || !dur) return;
+  if (!sel.options.length) fillTransitionSelect(sel, { includeInherit: true });
+  const type = tr && tr.type ? tr.type : 'inherit';
+  sel.value = type;
+  dur.value = String(tr && tr.duration ? tr.duration : 600);
+  dur.disabled = type === 'inherit' || type === 'none';
+}
+
+function readProjectTransitionInputs(prefix) {
+  const sel = $(`#${prefix}-tr-type`);
+  const dur = $(`#${prefix}-tr-dur`);
+  if (!sel || sel.value === 'inherit') return undefined;
+  return {
+    type: sel.value,
+    duration: sel.value === 'none' ? 0 : Math.max(100, Math.min(5000, Number(dur.value) || 600)),
+  };
+}
+
+for (const prefix of ['new', 'cv']) {
+  const sel = $(`#${prefix}-tr-type`);
+  const dur = $(`#${prefix}-tr-dur`);
+  if (sel && dur) {
+    sel.addEventListener('change', () => {
+      dur.disabled = sel.value === 'inherit' || sel.value === 'none';
+    });
+  }
+}
+
+let previewFlip = false;
+let previewAnims = [];
+
+function runTransitionPreview() {
+  if (!Transitions) return;
+  previewAnims.forEach((a) => {
+    try {
+      a.cancel();
+    } catch {
+      /* 忽略 */
+    }
+  });
+  previewAnims = [];
+
+  const slideA = $('#tr-preview .tr-a');
+  const slideB = $('#tr-preview .tr-b');
+  if (!slideA || !slideB) return;
+
+  const type = $('#tr-type').value || 'fade';
+  const duration = type === 'none' ? 0 : Number($('#tr-duration').value) || 600;
+  const outgoing = previewFlip ? slideB : slideA;
+  const incoming = previewFlip ? slideA : slideB;
+  previewFlip = !previewFlip;
+
+  for (const el of [outgoing, incoming]) {
+    el.style.zIndex = '';
+    el.style.opacity = '';
+    el.style.transform = '';
+    el.style.clipPath = '';
+  }
+  outgoing.style.zIndex = '1';
+  incoming.style.zIndex = '2';
+
+  if (type === 'none' || duration <= 0) return;
+  const def = Transitions.getTransition(type);
+  previewAnims =
+    def.run(outgoing, incoming, {
+      duration,
+      easing: Transitions.DEFAULT_EASING,
+    }) || [];
+}
+
+function syncGlobalTransitionDur() {
+  const isNone = $('#tr-type').value === 'none';
+  $('#tr-duration').disabled = isNone;
+  $('#tr-dur-text').textContent = isNone ? '即时' : `${$('#tr-duration').value}ms`;
+}
+
+$('#tr-type').addEventListener('change', () => {
+  syncGlobalTransitionDur();
+  runTransitionPreview();
+});
+$('#tr-duration').addEventListener('input', syncGlobalTransitionDur);
+$('#tr-duration').addEventListener('change', runTransitionPreview);
+$('#tr-replay').addEventListener('click', runTransitionPreview);
+
+$('#btn-transition').addEventListener('click', async () => {
+  fillTransitionSelect($('#tr-type'), { includeInherit: false });
+  $('#tr-msg').textContent = '';
+  try {
+    const cur =
+      typeof window.api.getTransitionSetting === 'function'
+        ? await window.api.getTransitionSetting()
+        : Transitions?.DEFAULT_TRANSITION;
+    if (cur) {
+      $('#tr-type').value = cur.type || 'fade';
+      $('#tr-duration').value = String(cur.duration || 600);
+    }
+  } catch {
+    /* 使用默认值 */
+  }
+  syncGlobalTransitionDur();
+  $('#dlg-transition').showModal();
+  runTransitionPreview();
+});
+
+$('#form-transition').addEventListener('submit', async (e) => {
+  if (e.submitter?.value !== 'ok') return;
+  const type = $('#tr-type').value || 'fade';
+  const duration = type === 'none' ? 0 : Number($('#tr-duration').value) || 600;
+  if (typeof window.api.setTransitionSetting === 'function') {
+    await window.api.setTransitionSetting({ type, duration });
+    showStatus(`默认转场已设为：${Transitions ? Transitions.getTransition(type).label : type}`);
+  }
+});
+
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      /* 降级到 execCommand */
+    }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  ta.remove();
+  return ok;
+}
+
+function renderWebInfo(info) {
+  const wrap = $('#web-url-list');
+  wrap.innerHTML = '';
+  const urls = Array.isArray(info?.urls) ? info.urls : [];
+  if (!urls.length) {
+    wrap.innerHTML = '<p class="tip">Web 服务尚未启动</p>';
+  }
+  for (const url of urls) {
+    const row = document.createElement('div');
+    row.className = 'web-url-row';
+
+    const span = document.createElement('span');
+    span.className = 'web-url-text';
+    span.textContent = url;
+    span.title = url;
+
+    const btnCopy = document.createElement('button');
+    btnCopy.type = 'button';
+    btnCopy.textContent = '复制';
+    btnCopy.addEventListener('click', async () => {
+      const ok = await copyText(url);
+      btnCopy.textContent = ok ? '已复制' : '复制失败';
+      setTimeout(() => {
+        btnCopy.textContent = '复制';
+      }, 1500);
+    });
+
+    row.appendChild(span);
+    row.appendChild(btnCopy);
+
+    if (!IS_WEB && typeof window.api.openExternal === 'function') {
+      const btnOpen = document.createElement('button');
+      btnOpen.type = 'button';
+      btnOpen.textContent = '打开';
+      btnOpen.addEventListener('click', () => window.api.openExternal(url));
+      row.appendChild(btnOpen);
+    }
+    wrap.appendChild(row);
+  }
+
+  const wsWrap = $('#web-ws-list');
+  if (wsWrap) {
+    wsWrap.innerHTML = '';
+    const wsUrls = Array.isArray(info?.wsUrls) ? info.wsUrls : [];
+    for (const wsUrl of wsUrls) {
+      const row = document.createElement('div');
+      row.className = 'web-url-row';
+
+      const span = document.createElement('span');
+      span.className = 'web-url-text';
+      span.textContent = wsUrl;
+      span.title = wsUrl;
+
+      const btnCopy = document.createElement('button');
+      btnCopy.type = 'button';
+      btnCopy.textContent = '复制';
+      btnCopy.addEventListener('click', async () => {
+        const ok = await copyText(wsUrl);
+        btnCopy.textContent = ok ? '已复制' : '复制失败';
+        setTimeout(() => {
+          btnCopy.textContent = '复制';
+        }, 1500);
+      });
+
+      row.appendChild(span);
+      row.appendChild(btnCopy);
+      wsWrap.appendChild(row);
+    }
+  }
+
+  const warn = $('#web-fallback-warn');
+  if (info?.fallbackFrom) {
+    warn.hidden = false;
+    warn.textContent = `原配置端口 ${info.fallbackFrom} 已被占用，当前自动使用端口 ${info.port}；可在下方修改为其他可用端口。`;
+  } else {
+    warn.hidden = true;
+    warn.textContent = '';
+  }
+
+  $('#web-port-input').value = String(info?.configuredPort || info?.port || 18800);
+}
+
+async function openWebDialog() {
+  if (typeof window.api.getWebInfo !== 'function') return;
+  const msg = $('#web-port-msg');
+  msg.textContent = '';
+  msg.className = 'tip';
+  try {
+    const info = await window.api.getWebInfo();
+    renderWebInfo(info);
+  } catch (err) {
+    msg.textContent = err?.message || '获取局域网信息失败';
+    msg.className = 'tip err';
+  }
+  if (!$('#dlg-web').open) $('#dlg-web').showModal();
+}
+
+$('#btn-web').addEventListener('click', openWebDialog);
+if (typeof window.api.onOpenWebSettings === 'function') {
+  window.api.onOpenWebSettings(openWebDialog);
+}
+
+$('#web-port-apply').addEventListener('click', async () => {
+  const port = Number($('#web-port-input').value);
+  const msg = $('#web-port-msg');
+  msg.className = 'tip';
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    msg.textContent = '请输入 1024–65535 之间的整数端口';
+    msg.className = 'tip err';
+    return;
+  }
+  msg.textContent = '正在应用端口…';
+  try {
+    const info = await window.api.setWebPort(port);
+    renderWebInfo(info);
+    if (IS_WEB && String(location.port || 80) !== String(info.port)) {
+      const nextUrl = `${location.protocol}//${location.hostname}:${info.port}/`;
+      msg.textContent = `端口已切换为 ${info.port}，正在跳转到新地址…`;
+      msg.className = 'tip ok';
+      setTimeout(() => {
+        location.href = nextUrl;
+      }, 600);
+    } else {
+      msg.textContent = `已切换到端口 ${info.port}，下次启动自动生效`;
+      msg.className = 'tip ok';
+    }
+  } catch (err) {
+    msg.textContent = err?.message || '修改端口失败';
+    msg.className = 'tip err';
+  }
+});
+
 $('#zoom-in').addEventListener('click', () => zoomCenter(1.2));
 $('#zoom-out').addEventListener('click', () => zoomCenter(1 / 1.2));
 $('#zoom-fit').addEventListener('click', fitView);
 
 function screenSize() {
+  if (IS_WEB && hostScreenSize) return hostScreenSize;
   return { w: Math.round(window.screen.width), h: Math.round(window.screen.height) };
 }
 
@@ -892,6 +1200,7 @@ $('#btn-new').addEventListener('click', () => {
   $('#new-screen-hint').textContent = screenHintText();
   fillScreenPresets('#new-screen-presets');
   applyCanvasMode('new', false);
+  syncProjectTransitionInputs('new', null);
   $('#dlg-new').showModal();
 });
 
@@ -909,6 +1218,7 @@ $('#form-new').addEventListener('submit', async (e) => {
     height: Number($('#new-height').value),
     auto,
     layout: auto ? await window.api.describeDisplayLayout() : undefined,
+    transition: readProjectTransitionInputs('new'),
   });
   resetHistory();
   select(null);
@@ -924,6 +1234,7 @@ $('#btn-canvas').addEventListener('click', () => {
   $('#cv-screen-hint').textContent = screenHintText();
   fillScreenPresets('#cv-screen-presets');
   applyCanvasMode('cv', !!project.canvas.auto);
+  syncProjectTransitionInputs('cv', project.transition);
   $('#dlg-canvas').showModal();
 });
 
@@ -949,6 +1260,9 @@ $('#form-canvas').addEventListener('submit', async (e) => {
       height: Math.max(90, Math.min(16384, Number($('#cv-height').value) || project.canvas.height)),
     };
   }
+  const nextTr = readProjectTransitionInputs('cv');
+  if (nextTr) project.transition = nextTr;
+  else delete project.transition;
   renderCanvas();
   renderProps();
   markDirty();
@@ -1006,19 +1320,36 @@ $('#p-source').addEventListener('change', () => {
   if (!c) return;
   pushHistory();
   c.source = $('#p-source').value.trim();
+  const nextTr = readProjectTransitionInputs('cv');
+  if (nextTr) project.transition = nextTr;
+  else delete project.transition;
   renderCanvas();
   renderProps();
   markDirty();
 });
 
 async function browseFor(c) {
-  const p = await window.api.openMediaDialog(c.type);
-  if (!p) return;
+  const onProgress = (loaded, total) => {
+    const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
+    $('#save-status').textContent = `正在上传素材… ${pct}%`;
+  };
+  let p;
+  try {
+    p = await window.api.openMediaDialog(c.type, onProgress);
+  } catch (err) {
+    $('#save-status').textContent = err?.message || '素材上传失败';
+    return;
+  }
+  if (!p) {
+    if (IS_WEB) $('#save-status').textContent = dirty ? '有未保存的修改' : '';
+    return;
+  }
   pushHistory();
   c.source = p;
   renderCanvas();
   renderProps();
   markDirty();
+  if (IS_WEB) $('#save-status').textContent = '素材已上传（有未保存的修改）';
 }
 
 $('#p-browse').addEventListener('click', () => {
@@ -1165,16 +1496,35 @@ viewport.addEventListener('dragleave', (e) => {
   if (!viewport.contains(e.relatedTarget)) viewport.classList.remove('drag-over');
 });
 
-viewport.addEventListener('drop', (e) => {
+viewport.addEventListener('drop', async (e) => {
   e.preventDefault();
   viewport.classList.remove('drag-over');
 
   const at = clientToCanvas(e.clientX, e.clientY);
   const file = e.dataTransfer.files && e.dataTransfer.files[0];
   if (file) {
-    const p = window.api.getPathForFile(file);
+    const p = window.api.getPathForFile && window.api.getPathForFile(file);
     if (p) {
       addComponentByPath(p, at);
+      return;
+    }
+    if (window.api.uploadMedia) {
+      const ext = String(file.name || '').split('.').pop().toLowerCase();
+      if (!EXT_TYPE[ext]) {
+        $('#save-status').textContent = '不支持的文件类型';
+        return;
+      }
+      try {
+        $('#save-status').textContent = '正在上传素材… 0%';
+        const uploaded = await window.api.uploadMedia(file, (loaded, total) => {
+          const pct = total > 0 ? Math.round((loaded / total) * 100) : 0;
+          $('#save-status').textContent = `正在上传素材… ${pct}%`;
+        });
+        addComponentByPath(uploaded.path, at);
+        $('#save-status').textContent = '素材已上传（有未保存的修改）';
+      } catch (err) {
+        $('#save-status').textContent = err?.message || '素材上传失败';
+      }
       return;
     }
   }
@@ -1248,6 +1598,21 @@ window.addEventListener('resize', () => {
 /* ---------------- 初始化 ---------------- */
 
 async function init() {
+  if (IS_WEB) {
+    $('#web-badge').hidden = false;
+    $('#btn-quit').hidden = true;
+    $('#p-browse').textContent = '上传…';
+    $('#p-source').placeholder = '上传文件、主控机路径或网址';
+    try {
+      const regions = await window.api.listDisplayRegions();
+      if (Array.isArray(regions) && regions.length) {
+        hostScreenSize = { w: regions[0].width, h: regions[0].height };
+      }
+    } catch {
+      /* 忽略 */
+    }
+  }
+
   let data = await window.api.getActiveProject();
   if (!data) {
     data = await window.api.createProject({ name: '我的屏幕墙', width: 1920, height: 1080 });

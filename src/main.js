@@ -9,12 +9,16 @@ const {
   nativeImage,
   dialog,
   screen,
+  clipboard,
+  shell,
 } = require('electron');
 const path = require('node:path');
 const os = require('node:os');
 const ConfigStore = require('./config');
 const StreamService = require('./streams');
+const { WebEditorServer } = require('./web-server');
 const { parseAvcCodec, isStreamUrl } = require('./shared/codecs');
+const { listTransitions, resolveTransition } = require('./shared/transitions');
 const { listDisplayRegions, pickDisplayRegion, describeDisplayLayout } = require('./display');
 
 const SMOKE = process.argv.includes('--smoke-test');
@@ -32,6 +36,13 @@ if (HEADLESS) {
 
 const store = new ConfigStore(app.getPath('userData'));
 const streamService = new StreamService();
+const webServer = new WebEditorServer({
+  store,
+  streamService,
+  getDisplays: () => screen.getAllDisplays(),
+  onProjectChanged: (opts) => broadcastProject(opts),
+  onServerChanged: () => updateTrayMenu(),
+});
 
 let playerWin = null;
 let editorWin = null;
@@ -129,7 +140,10 @@ function createPlayer() {
   // 显示/恢复时重发一次渲染：兜底首次渲染不可见（黑屏）的情况
   win.on('show', () => {
     if (!HEADLESS && playerWin === win && !win.isDestroyed()) {
-      win.webContents.send('project:changed', store.readActiveProject());
+      win.webContents.send('project:changed', {
+        project: store.readActiveProject(),
+        transition: { type: 'none', duration: 0 },
+      });
     }
   });
   // close 即摘除引用（不等 closed）：showPlayer() 不会拿到正在销毁的窗口，
@@ -181,26 +195,88 @@ function showPlayer() {
   return createPlayer();
 }
 
+function openWebSettings() {
+  const existed = !!(editorWin && !editorWin.isDestroyed());
+  const win = openEditor();
+  if (!win || win.isDestroyed()) return;
+  const trigger = () => {
+    if (!win.isDestroyed()) win.webContents.send('editor:openWebSettings');
+  };
+  if (existed && !win.webContents.isLoading()) {
+    trigger();
+  } else {
+    win.webContents.once('did-finish-load', trigger);
+  }
+}
+
+function updateTrayMenu() {
+  if (!tray) return;
+  const info = webServer.getInfo();
+  const urls = info.urls || [];
+  const primaryUrl = info.primaryUrl || '';
+
+  const webItems = [];
+  if (primaryUrl) {
+    webItems.push({
+      label: '在浏览器中打开编辑页',
+      click: () => shell.openExternal(primaryUrl),
+    });
+    if (urls.length <= 1) {
+      webItems.push({
+        label: `复制局域网地址（${primaryUrl}）`,
+        click: () => clipboard.writeText(primaryUrl),
+      });
+    } else {
+      webItems.push({
+        label: `局域网地址（${primaryUrl}）`,
+        submenu: urls.map((u) => ({
+          label: `复制 ${u}`,
+          click: () => clipboard.writeText(u),
+        })),
+      });
+    }
+  } else {
+    webItems.push({ label: '局域网服务启动中…', enabled: false });
+  }
+  webItems.push({ label: '局域网端口设置…', click: () => openWebSettings() });
+
+  const menu = Menu.buildFromTemplate([
+    { label: '编辑…', click: () => openEditor() },
+    ...webItems,
+    { type: 'separator' },
+    { label: '显示播放器', click: () => showPlayer() },
+    { type: 'separator' },
+    { label: '退出屏幕墙', click: () => app.quit() },
+  ]);
+  tray.setToolTip(primaryUrl ? `屏幕墙\n局域网编辑：${primaryUrl}` : '屏幕墙');
+  tray.setContextMenu(menu);
+}
+
 function buildTray() {
   const iconPath = path.join(__dirname, '..', 'assets', 'tray.png');
   let image = nativeImage.createFromPath(iconPath);
   if (image.isEmpty()) image = nativeImage.createEmpty();
   tray = new Tray(image);
-  const menu = Menu.buildFromTemplate([
-    { label: '编辑…', click: () => openEditor() },
-    { label: '显示播放器', click: () => showPlayer() },
-    { type: 'separator' },
-    { label: '退出屏幕墙', click: () => app.quit() },
-  ]);
-  tray.setToolTip('屏幕墙');
-  tray.setContextMenu(menu);
+  updateTrayMenu();
   tray.on('double-click', () => openEditor());
 }
 
-function broadcastProject() {
-  if (!playerWin) return;
-  playerWin.webContents.send('project:changed', store.readActiveProject());
-  applyPlayerPlacement();
+function broadcastProject(options = {}) {
+  const project = store.readActiveProject();
+  const transition = resolveTransition({
+    override: options.transition,
+    project,
+    global: store.getTransition(),
+  });
+  if (playerWin && !playerWin.isDestroyed()) {
+    playerWin.webContents.send('project:changed', {
+      project,
+      transition,
+      forceTransition: !!options.forceTransition,
+    });
+    applyPlayerPlacement();
+  }
+  webServer.notifyProjectChanged(transition);
 }
 
 ipcMain.handle('displays:layout', () => listDisplayRegions(screen.getAllDisplays()));
@@ -225,11 +301,14 @@ ipcMain.handle('projects:save', (_event, project) => {
   broadcastProject();
   return saved;
 });
-ipcMain.handle('projects:setActive', (_event, id) => {
+ipcMain.handle('projects:setActive', (_event, id, transition) => {
   store.setActiveProjectId(id);
-  broadcastProject();
+  broadcastProject({ transition, forceTransition: transition != null });
   return store.readActiveProject();
 });
+ipcMain.handle('transitions:list', () => listTransitions());
+ipcMain.handle('settings:getTransition', () => store.getTransition());
+ipcMain.handle('settings:setTransition', (_event, t) => store.setTransition(t));
 
 ipcMain.handle('dialog:openMedia', async (_event, type) => {
   // 自检模式返回固定路径，避免弹出真实对话框阻塞自动化
@@ -254,6 +333,13 @@ ipcMain.handle('dialog:openMedia', async (_event, type) => {
     ? await dialog.showOpenDialog(editorWin, options)
     : await dialog.showOpenDialog(options);
   return result.canceled ? null : result.filePaths[0];
+});
+
+ipcMain.handle('web:info', () => webServer.getInfo());
+ipcMain.handle('web:setPort', (_event, port) => webServer.changePort(port));
+ipcMain.handle('shell:openExternal', (_event, url) => {
+  if (/^https?:\/\//i.test(String(url || ''))) return shell.openExternal(url);
+  return undefined;
 });
 
 ipcMain.on('app:quit', () => app.quit());
@@ -854,6 +940,285 @@ async function startVerify() {
         ? await rebuilt.webContents.executeJavaScript(`!!document.getElementById('stage')`)
         : false;
     assert(revived, '关闭播放器后应能通过托盘重建');
+
+    // 局域网 Web 编辑器断言：静态页、REST API、素材上传/Range/防越权、流代理、真实浏览器端保存热更新、端口切换
+    {
+      const webInfo = webServer.getInfo();
+      assert(webInfo.port > 0 && webInfo.localUrl, `Web 服务未就绪: ${JSON.stringify(webInfo)}`);
+      const base = webInfo.localUrl;
+
+      // 静态页面与基础信息
+      const htmlRes = await fetch(`${base}/`);
+      const htmlText = await htmlRes.text();
+      assert(
+        htmlRes.status === 200 && htmlText.includes('web-api.js') && htmlText.includes('editor.js'),
+        `Web 编辑页加载失败: HTTP ${htmlRes.status}`,
+      );
+      const infoRes = await fetch(`${base}/api/info`);
+      const infoJson = await infoRes.json();
+      assert(
+        infoRes.status === 200 && infoJson.port === webInfo.port && Array.isArray(infoJson.urls),
+        `Web 信息接口异常: ${JSON.stringify(infoJson)}`,
+      );
+
+      // 素材上传 + 正常预览 + Range 请求 + 越权拦截
+      const sampleBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+      const upRes = await fetch(`${base}/api/media/upload`, {
+        method: 'POST',
+        headers: {
+          'X-Filename': encodeURIComponent('测试图片.png'),
+          'Content-Type': 'image/png',
+        },
+        body: sampleBytes,
+      });
+      const upJson = await upRes.json();
+      assert(
+        upRes.status === 200 && upJson.path && upJson.url && upJson.size === sampleBytes.length,
+        `素材上传失败: ${upRes.status} ${JSON.stringify(upJson)}`,
+      );
+      const fileRes = await fetch(`${base}${upJson.url}`);
+      const fileBuf = Buffer.from(await fileRes.arrayBuffer());
+      assert(
+        fileRes.status === 200 && fileBuf.equals(sampleBytes),
+        `上传素材回读不符: HTTP ${fileRes.status} len=${fileBuf.length}`,
+      );
+      const rangeRes = await fetch(`${base}${upJson.url}`, { headers: { Range: 'bytes=0-3' } });
+      const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
+      assert(
+        rangeRes.status === 206 && rangeBuf.length === 4 && rangeBuf[0] === 0x89,
+        `素材 Range 预览失败: HTTP ${rangeRes.status} len=${rangeBuf.length}`,
+      );
+      const denyRes = await fetch(
+        `${base}/api/media/file?path=${encodeURIComponent(path.join(__dirname, '..', 'package.json'))}`,
+      );
+      assert(denyRes.status === 403, `非白名单文件应返回 403，实际 ${denyRes.status}`);
+
+      // RTSP 流代理接口
+      const stOpen = await fetch(`${base}/api/streams/open`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'rtsp://127.0.0.1:9/web-stream-check' }),
+      });
+      const stInfo = await stOpen.json();
+      assert(
+        stOpen.status === 200 && stInfo && String(stInfo.url).startsWith('/api/streams/s/'),
+        `Web 流代理地址异常: ${JSON.stringify(stInfo)}`,
+      );
+      const stFeed = await fetch(`${base}${stInfo.url}`);
+      assert(stFeed.status === 200, `Web 流转发应返回 200，实际 ${stFeed.status}`);
+      try {
+        if (stFeed.body) await stFeed.body.cancel();
+      } catch {
+        /* 忽略 */
+      }
+
+      // 真实浏览器窗口（无 preload，纯走 web-api.js）：加载编辑器、保存项目并触发播放器热更新
+      const webWin = new BrowserWindow({
+        show: false,
+        width: 1280,
+        height: 800,
+        webPreferences: { contextIsolation: true, nodeIntegration: false },
+      });
+      watch(webWin, 'web-editor');
+      await webWin.loadURL(`${base}/`);
+      await wait(1200);
+      const webCheck = await webWin.webContents.executeJavaScript(`(async () => {
+        const isWeb = !!window.api && window.api.isWeb === true;
+        const badgeVisible = !document.getElementById('web-badge').hidden;
+        const quitHidden = document.getElementById('btn-quit').hidden;
+        const browseText = document.getElementById('p-browse').textContent;
+        const created = await window.api.createProject({ name: 'Web局域网项目', width: 1280, height: 720 });
+        created.components.push({
+          id: 'w1', type: 'image', source: ${JSON.stringify(upJson.path)},
+          x: 20, y: 30, width: 300, height: 200,
+          rotation: 0, mirrorX: false, mirrorY: false, zIndex: 1, fit: 'contain',
+        });
+        await window.api.saveProject(created);
+        return { isWeb, badgeVisible, quitHidden, browseText };
+      })()`);
+      assert(
+        webCheck.isWeb && webCheck.badgeVisible && webCheck.quitHidden && webCheck.browseText === '上传…',
+        `Web 编辑器界面状态异常: ${JSON.stringify(webCheck)}`,
+      );
+      await wait(500);
+      const syncedPlayer =
+        rebuilt && !rebuilt.isDestroyed()
+          ? await rebuilt.webContents.executeJavaScript(`({
+              comps: document.querySelectorAll('#stage .comp').length,
+              hasImg: !!document.querySelector('#stage img'),
+            })`)
+          : null;
+      assert(
+        syncedPlayer && syncedPlayer.comps === 1 && syncedPlayer.hasImg,
+        `Web 端保存后播放器应实时热更新: ${JSON.stringify(syncedPlayer)}`,
+      );
+      webWin.close();
+
+      // 端口切换校验：非法端口返回 400；合法新端口可切换并持久化
+      const badPortRes = await fetch(`${base}/api/settings/web-port`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ port: 80 }),
+      });
+      assert(badPortRes.status === 400, `非法端口应返回 400，实际 ${badPortRes.status}`);
+
+      const newPort = webInfo.port === 18899 ? 18898 : 18899;
+      const chgRes = await fetch(`${base}/api/settings/web-port`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ port: newPort }),
+      });
+      const chgJson = await chgRes.json();
+      assert(
+        chgRes.status === 200 && chgJson.port === newPort && store.getWebPort() === newPort,
+        `端口切换失败: ${chgRes.status} ${JSON.stringify(chgJson)}`,
+      );
+      const newPing = await fetch(`http://127.0.0.1:${newPort}/api/info`);
+      assert(newPing.status === 200, `新端口 ${newPort} 未正常响应: HTTP ${newPing.status}`);
+
+      // WebSocket 远程控制断言：连接、获取项目列表、按 ID 与按名称切换、热更新播放器、事件推送与错误校验
+      const wsResult = await editorWin.webContents.executeJavaScript(`(async () => {
+        const ws = new WebSocket('ws://127.0.0.1:${newPort}/ws');
+        const events = [];
+        const pending = new Map();
+        ws.addEventListener('message', (ev) => {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'response' && msg.id && pending.has(msg.id)) {
+            const fn = pending.get(msg.id);
+            pending.delete(msg.id);
+            fn(msg);
+          } else {
+            events.push(msg);
+          }
+        });
+        await new Promise((resolve, reject) => {
+          ws.addEventListener('open', resolve, { once: true });
+          ws.addEventListener('error', () => reject(new Error('ws open error')), { once: true });
+        });
+        const call = (payload) => new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('ws timeout: ' + payload.action)), 4000);
+          pending.set(payload.id, (res) => { clearTimeout(t); resolve(res); });
+          ws.send(JSON.stringify(payload));
+        });
+        await new Promise((r) => setTimeout(r, 150));
+
+        const listRes = await call({ id: 'l1', action: 'projects.list' });
+        const target = (listRes.data?.projects || []).find((p) => p.name === '流程测试');
+        const swById = target
+          ? await call({ id: 's1', action: 'projects.switch', projectId: target.id })
+          : null;
+        await new Promise((r) => setTimeout(r, 150));
+        const swBad = await call({ id: 's2', action: 'projects.switch', projectId: 'no-such-id' });
+        const pingRes = await call({ id: 'p1', action: 'ping' });
+        const swByName = await call({ id: 's3', action: 'projects.switch', name: 'Web局域网项目' });
+        await new Promise((r) => setTimeout(r, 150));
+        ws.close();
+        return {
+          connectedEvent: events.some((e) => e.type === 'event' && e.event === 'connected'),
+          changedCount: events.filter((e) => e.type === 'event' && e.event === 'project.changed').length,
+          listOk: !!listRes.ok && (listRes.data?.projects || []).length >= 2,
+          swByIdOk: !!(swById && swById.ok && swById.data?.project?.name === '流程测试'),
+          swBadRejected: swBad.ok === false,
+          pingOk: !!pingRes.ok,
+          swByNameOk: !!(swByName && swByName.ok && swByName.data?.project?.name === 'Web局域网项目'),
+        };
+      })()`);
+      assert(wsResult.connectedEvent, `WS 连接事件未收到: ${JSON.stringify(wsResult)}`);
+      assert(wsResult.listOk, `WS projects.list 失败: ${JSON.stringify(wsResult)}`);
+      assert(wsResult.swByIdOk, `WS 按 projectId 切换失败: ${JSON.stringify(wsResult)}`);
+      assert(wsResult.swBadRejected, `WS 不存在的项目应返回 ok:false: ${JSON.stringify(wsResult)}`);
+      assert(wsResult.pingOk, `WS ping 失败: ${JSON.stringify(wsResult)}`);
+      assert(wsResult.swByNameOk, `WS 按 name 切换失败: ${JSON.stringify(wsResult)}`);
+      assert(wsResult.changedCount >= 2, `WS 应收到 project.changed 广播事件: ${JSON.stringify(wsResult)}`);
+
+      // 验证通过 WS 切回「流程测试」时播放器 DOM 实时切换到 2 个组件 + 转场框架断言
+      const trApi = await (await fetch(`http://127.0.0.1:${newPort}/api/transitions`)).json();
+      assert(
+        Array.isArray(trApi.transitions) && trApi.transitions.length >= 11,
+        `内置转场数量应不少于 11 个，实际 ${trApi.transitions?.length}`,
+      );
+      const setTrRes = await fetch(`http://127.0.0.1:${newPort}/api/settings/transition`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'wipe-left', duration: 250 }),
+      });
+      const setTrJson = await setTrRes.json();
+      assert(
+        setTrRes.status === 200 && setTrJson.type === 'wipe-left' && setTrJson.duration === 250,
+        `全局转场保存失败: ${JSON.stringify(setTrJson)}`,
+      );
+
+      // 编辑器「转场效果」弹窗与实时预览断言
+      const trDlg = await editorWin.webContents.executeJavaScript(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        document.getElementById('btn-transition').click();
+        await sleep(120);
+        const dlg = document.getElementById('dlg-transition');
+        const opts = document.querySelectorAll('#tr-type option').length;
+        const opened = dlg.open;
+        if (opened) dlg.close();
+        return { opened, opts };
+      })()`);
+      assert(trDlg.opened && trDlg.opts >= 11, `转场设置弹窗异常: ${JSON.stringify(trDlg)}`);
+
+      // WS transitions.list、非法转场拦截、以及动态指定 slide-left 切回「流程测试」
+      const swPlayerCheck = await editorWin.webContents.executeJavaScript(`(async () => {
+        const ws = new WebSocket('ws://127.0.0.1:${newPort}/ws');
+        const pending = new Map();
+        ws.addEventListener('message', (ev) => {
+          const m = JSON.parse(ev.data);
+          if (m.type === 'response' && m.id && pending.has(m.id)) {
+            const fn = pending.get(m.id);
+            pending.delete(m.id);
+            fn(m);
+          }
+        });
+        await new Promise((resolve, reject) => {
+          ws.addEventListener('open', resolve, { once: true });
+          ws.addEventListener('error', () => reject(new Error('ws open error')), { once: true });
+        });
+        const call = (p) => new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('ws timeout')), 4000);
+          pending.set(p.id, (r) => { clearTimeout(t); resolve(r); });
+          ws.send(JSON.stringify(p));
+        });
+        const tl = await call({ id: 'tl', action: 'transitions.list' });
+        const badTr = await call({ id: 'bt', action: 'projects.switch', name: '流程测试', transition: 'no-such-fx' });
+        const okSw = await call({
+          id: 'fin',
+          action: 'projects.switch',
+          name: '流程测试',
+          transition: { type: 'slide-left', duration: 220 },
+        });
+        ws.close();
+        return {
+          tlOk: !!tl.ok && (tl.data?.transitions || []).length >= 11 && tl.data?.defaultTransition?.type === 'wipe-left',
+          badTrRejected: badTr.ok === false,
+          swOk: !!okSw.ok && okSw.data?.transition?.type === 'slide-left',
+        };
+      })()`);
+      assert(swPlayerCheck.tlOk, `WS transitions.list 失败: ${JSON.stringify(swPlayerCheck)}`);
+      assert(swPlayerCheck.badTrRejected, `WS 非法转场应返回 ok:false: ${JSON.stringify(swPlayerCheck)}`);
+      assert(swPlayerCheck.swOk, `WS 指定 slide-left 切换失败: ${JSON.stringify(swPlayerCheck)}`);
+
+      await wait(900);
+      const wsPlayerDom =
+        rebuilt && !rebuilt.isDestroyed()
+          ? await rebuilt.webContents.executeJavaScript(`({
+              comps: document.querySelectorAll('#stage .comp').length,
+              layers: document.querySelectorAll('.stage-layer').length,
+              tr: window.__playerTransitionState,
+            })`)
+          : null;
+      assert(
+        wsPlayerDom && wsPlayerDom.comps === 2 && wsPlayerDom.layers === 1,
+        `WS 转场结束后播放器应保留 1 个舞台层且含 2 个组件: ${JSON.stringify(wsPlayerDom)}`,
+      );
+      assert(
+        wsPlayerDom && wsPlayerDom.tr && wsPlayerDom.tr.lastType === 'slide-left' && !wsPlayerDom.tr.running,
+        `播放器应已执行完成 slide-left 转场: ${JSON.stringify(wsPlayerDom)}`,
+      );
+    }
   } catch (err) {
     problems.push(`[verify] 执行断言时抛错: ${err && (err.stack || err.message)}`);
   }
@@ -868,9 +1233,14 @@ async function startVerify() {
   }
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   store.ensure();
   buildTray();
+  try {
+    await webServer.start(HEADLESS ? 0 : store.getWebPort());
+  } catch (err) {
+    console.error('web server start failed:', err);
+  }
   createPlayer();
 
   const active = store.readActiveProject();
@@ -878,6 +1248,10 @@ app.whenReady().then(() => {
 
   if (VERIFY) startVerify();
   else if (SMOKE) startSmoke();
+});
+
+app.on('before-quit', () => {
+  webServer.stop();
 });
 
 // 常驻托盘：关闭所有窗口也不退出

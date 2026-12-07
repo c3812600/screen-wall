@@ -14,9 +14,18 @@ body {
   position: absolute;
   inset: 0;
   overflow: hidden;
+  background: #000;
 }
 
-#stage {
+.stage-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: #000;
+  will-change: opacity, transform, clip-path;
+}
+
+.stage {
   position: absolute;
   left: 0;
   top: 0;

@@ -8,13 +8,16 @@
   <body>
     <header id="toolbar">
       <span class="brand">屏幕墙</span>
+      <span id="web-badge" class="badge" hidden>局域网</span>
       <button id="btn-new">新建项目</button>
       <button id="btn-open">打开项目</button>
       <button id="btn-save">保存</button>
       <button id="btn-canvas">画布设置</button>
+      <button id="btn-transition" title="配置切换项目时的默认转场动画">转场效果</button>
       <span id="project-meta" class="meta">未打开项目</span>
       <span id="save-status" class="meta"></span>
-      <button id="btn-help" class="push" title="快捷键与操作说明（F1）">快捷键</button>
+      <button id="btn-web" class="push" title="查看局域网访问地址与端口设置">局域网访问</button>
+      <button id="btn-help" title="快捷键与操作说明（F1）">快捷键</button>
       <button id="btn-quit">退出</button>
     </header>
 
@@ -126,6 +129,11 @@
           <button type="button" id="new-use-screen">当前屏幕</button>
         </div>
         <p class="tip" id="new-screen-hint"></p>
+        <label>切入转场</label>
+        <div class="row">
+          <select id="new-tr-type" title="切换到此项目时的入场转场效果"></select>
+          <input id="new-tr-dur" type="number" min="100" max="5000" step="50" value="600" title="转场时长（毫秒）" class="dur-input" />
+        </div>
         <p class="tip">画布分辨率即输出屏幕的逻辑分辨率（如 1920×1080）</p>
         <menu>
           <button value="cancel">取消</button>
@@ -149,6 +157,11 @@
           <button type="button" id="cv-use-screen">当前屏幕</button>
         </div>
         <p class="tip" id="cv-screen-hint"></p>
+        <label>切入转场</label>
+        <div class="row">
+          <select id="cv-tr-type" title="切换到此项目时的入场转场效果"></select>
+          <input id="cv-tr-dur" type="number" min="100" max="5000" step="50" value="600" title="转场时长（毫秒）" class="dur-input" />
+        </div>
         <menu>
           <button value="cancel">取消</button>
           <button value="ok" class="primary">应用</button>
@@ -195,8 +208,57 @@
       </form>
     </dialog>
 
+    <dialog id="dlg-transition">
+      <form method="dialog" id="form-transition">
+        <h2>全局默认转场效果</h2>
+        <p class="tip">切换不同项目时生效（单项目可在「画布设置」中覆盖，WebSocket 指令也可按次覆盖）。</p>
+        <label>
+          转场类型
+          <select id="tr-type"></select>
+        </label>
+        <label>
+          转场时长 <span id="tr-dur-text" class="value">600ms</span>
+          <input id="tr-duration" type="range" min="150" max="2500" step="50" value="600" />
+        </label>
+        <div id="tr-preview">
+          <div class="tr-slide tr-a"><span>场景 A · 展厅主屏</span></div>
+          <div class="tr-slide tr-b"><span>场景 B · 数据大屏</span></div>
+        </div>
+        <div class="row">
+          <button type="button" id="tr-replay">预览效果</button>
+          <span id="tr-msg" class="tip tr-inline-msg"></span>
+        </div>
+        <menu>
+          <button value="cancel">取消</button>
+          <button value="ok" class="primary">保存设置</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <dialog id="dlg-web">
+      <form method="dialog" id="form-web">
+        <h2>局域网 Web 编辑与远程控制</h2>
+        <p class="tip">同一局域网内的电脑或平板在浏览器中打开以下地址即可远程编辑屏幕墙：</p>
+        <div id="web-url-list"></div>
+        <p class="tip">第三方中控 / 远程程序可通过以下 WebSocket 地址获取项目列表与切换项目：</p>
+        <div id="web-ws-list"></div>
+        <p class="tip" id="web-fallback-warn" hidden></p>
+        <label>
+          服务端口（1024–65535）
+          <div class="row">
+            <input id="web-port-input" type="number" min="1024" max="65535" step="1" />
+            <button type="button" id="web-port-apply" class="primary">应用端口</button>
+          </div>
+        </label>
+        <p class="tip" id="web-port-msg"></p>
+        <menu><button value="cancel">关闭</button></menu>
+      </form>
+    </dialog>
+
+    <script src="web-api.js"></script>
     <script src="../shared/codecs.js"></script>
     <script src="../shared/stream.js"></script>
+    <script src="../shared/transitions.js"></script>
     <script src="editor.js"></script>
   </body>
 </html>
